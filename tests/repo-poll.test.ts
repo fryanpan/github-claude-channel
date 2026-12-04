@@ -93,6 +93,21 @@ describe("RepoPoller", () => {
     expect(lines).toEqual([]);
   });
 
+  test("a re-run of the same check suite is news", async () => {
+    const { gh, lines, poller, advance } = setup();
+    await poller.pollAll(new Set([REPO]));
+    advance(30_000);
+    gh.state.runs = [run(7, { conclusion: "failure", run_attempt: 1 })];
+    await poller.pollAll(new Set([REPO]));
+    advance(30_000);
+    gh.state.runs = [run(7, { conclusion: "success", run_attempt: 2, updated_at: new Date(T0 + 50_000).toISOString() })];
+    await poller.pollAll(new Set([REPO]));
+    expect(lines).toEqual([
+      "❌ CI **failure** on `riverbend/harborlight` (`feature` @ abcdef7)",
+      "✅ CI **success** on `riverbend/harborlight` (`feature` @ abcdef7)",
+    ]);
+  });
+
   test("sends the last ETag and treats 304 as nothing new", async () => {
     const { gh, poller, advance } = setup();
     gh.state.runs = [run(5)];

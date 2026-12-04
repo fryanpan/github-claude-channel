@@ -45,15 +45,18 @@ export function prLine(repo: string, pr: ClosedPr): string {
  * so an event that arrives both ways is delivered once.
  *
  * A workflow run's `check_suite_id` is the id of the check suite a CI
- * notification points at, so both paths key CI on it. A closed PR keys on its
+ * notification points at, so both paths key CI on it, plus the run attempt:
+ * a re-run keeps its run id and its check suite id (measured on a public
+ * repo's attempt 1 and 2) and only the attempt moves, so a flaky failure
+ * re-run to green is news. A closed PR keys on its
  * number and `closed_at`, so a PR reopened and closed again is news again.
  */
 export class Reported {
   private keys = new Set<string>();
   constructor(private readonly cap = 10_000) {}
 
-  static ci(repo: string, checkSuiteId: number | string): string {
-    return `ci:${repo}:${checkSuiteId}`;
+  static ci(repo: string, checkSuiteId: number | string, attempt = 1): string {
+    return `ci:${repo}:${checkSuiteId}:${attempt}`;
   }
 
   static pr(repo: string, number: number, closedAt: string | null): string {
@@ -77,9 +80,12 @@ export class Reported {
   }
 }
 
-interface WorkflowRun {
+export interface WorkflowRun {
   id: number;
   check_suite_id: number | null;
+  run_attempt?: number;
+  event?: string;
+  created_at?: string;
   status: string;
   conclusion: string | null;
   head_branch: string | null;
@@ -109,6 +115,9 @@ export interface RepoPollerDeps {
   deliver: (repo: string, message: string) => void;
   onMerge: (repo: string, prNumber: number, title: string, mergedAt: number) => void;
   reported: Reported;
+  /** A run another reader owns: the deploy watch announces a merge's deploy
+   *  run as a deploy, so the repo poll leaves it alone. */
+  skipRun?: (repo: string, run: WorkflowRun) => boolean;
   now?: () => number;
   log?: (msg: string) => void;
 }
@@ -180,9 +189,12 @@ export class RepoPoller {
       this.log(`Repo poll ${path} answered ${res.status}; backing off ${repo}`);
       return null;
     }
-    setEtag(res.headers.get("etag") ?? undefined);
     try {
-      return (await res.json()) as T;
+      const body = (await res.json()) as T;
+      // Only after the body parsed: an ETag for a page never read would turn
+      // the next poll into a 304 and lose that page.
+      setEtag(res.headers.get("etag") ?? undefined);
+      return body;
     } catch {
       return null;
     }
@@ -200,11 +212,12 @@ export class RepoPoller {
 
     for (const run of runs) {
       if (run.status !== "completed" || !run.conclusion) continue;
-      const key = Reported.ci(repo, run.check_suite_id ?? `run-${run.id}`);
+      const key = Reported.ci(repo, run.check_suite_id ?? `run-${run.id}`, run.run_attempt ?? 1);
       // First sight of a repo: what has already finished is history. Mark it
       // seen and announce nothing.
       if (first) { this.deps.reported.claim(key); continue; }
       if (Date.parse(run.updated_at) < floor) continue;
+      if (this.deps.skipRun?.(repo, run)) continue;
       if (!this.deps.reported.claim(key)) continue;
       this.deps.deliver(repo, ciLine(repo, {
         conclusion: run.conclusion, head_branch: run.head_branch, head_sha: run.head_sha,

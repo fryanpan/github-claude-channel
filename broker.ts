@@ -16,7 +16,7 @@
  */
 
 import { formatNotif, isNewIssue, type GHNotif } from "./shared/format-notif.ts";
-import { ciLine, prLine, Reported, RepoPoller } from "./shared/repo-poll.ts";
+import { ciLine, prLine, Reported, RepoPoller, type WorkflowRun } from "./shared/repo-poll.ts";
 
 const PORT = parseInt(process.env.GITHUB_CHANNEL_PORT ?? "7902", 10);
 /**
@@ -70,7 +70,7 @@ const API_BASE = (process.env.GITHUB_CHANNEL_API_BASE ?? "https://api.github.com
 const NOTIFICATION_POLL_MS = parseInt(process.env.GITHUB_CHANNEL_NOTIF_POLL_MS ?? "5000", 10);
 /** Two conditional requests per watched repo per interval; a 304 is free. */
 const REPO_POLL_MS = parseInt(process.env.GITHUB_CHANNEL_REPO_POLL_MS ?? "30000", 10);
-const DEPLOY_POLL_MS = 30_000;
+const DEPLOY_POLL_MS = parseInt(process.env.GITHUB_CHANNEL_DEPLOY_POLL_MS ?? "30000", 10);
 const DEPLOY_WATCH_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 const SESSION_TIMEOUT_MS = 30_000; // drop session if no heartbeat
 
@@ -214,10 +214,25 @@ async function handleCheckSuiteNotif(repo: string, suiteUrl: string) {
       head_sha: string;
     };
     if (suite.status !== "completed" || !suite.conclusion) return;
-    if (!reported.claim(Reported.ci(repo, suite.id))) return; // the repo poll got it first
+    // The suite carries no attempt number; its Actions run does.
+    const attempt = await runAttempt(repo, suite.id);
+    if (!reported.claim(Reported.ci(repo, suite.id, attempt))) return; // the repo poll got it first
     deliver(repo, ciLine(repo, { ...suite, conclusion: suite.conclusion }));
   } catch (e) {
     log(`Check suite fetch error: ${e}`);
+  }
+}
+
+/** The attempt number of the workflow run behind a check suite: 1 when the
+ *  suite is not an Actions run or the lookup fails. */
+async function runAttempt(repo: string, suiteId: number): Promise<number> {
+  try {
+    const res = await ghFetch(`/repos/${repo}/actions/runs?check_suite_id=${suiteId}&per_page=1`);
+    if (!res.ok) return 1;
+    const body = await res.json() as { workflow_runs?: Array<{ run_attempt?: number }> };
+    return body.workflow_runs?.[0]?.run_attempt ?? 1;
+  } catch {
+    return 1;
   }
 }
 
@@ -293,6 +308,8 @@ async function pollDeployWatches() {
     const data = await res.json() as {
       workflow_runs: Array<{
         id: number;
+        check_suite_id: number | null;
+        run_attempt?: number;
         name: string;
         status: string;
         conclusion: string | null;
@@ -312,6 +329,8 @@ async function pollDeployWatches() {
       if (runCreatedAt < since) continue; // predates all active watches
 
       reportedRunIds.add(runId);
+      // The repo poll must not announce the same run again as plain CI.
+      reported.claim(Reported.ci(repo, run.check_suite_id ?? `run-${run.id}`, run.run_attempt ?? 1));
 
       const icon = run.conclusion === "success" ? "🚀" : "💥";
       deliver(repo, `${icon} Deploy **${run.name}** ${run.conclusion ?? "unknown"} on \`${repo}\` (${run.head_sha.slice(0, 7)} @ \`${run.head_branch}\`)\n${run.html_url}`);
@@ -337,11 +356,21 @@ async function notificationLoop() {
   }
 }
 
+/** The run pollDeployWatches will announce as a deploy: a push to main
+ *  created after an active watch's merge. */
+function isDeployRun(repo: string, run: WorkflowRun): boolean {
+  const active = (deployWatches.get(repo) ?? []).filter((w) => Date.now() < w.expiresAt);
+  if (active.length === 0 || run.event !== "push" || run.head_branch !== "main") return false;
+  const since = Math.min(...active.map((w) => w.mergedAt));
+  return Date.parse(run.created_at ?? "") >= since;
+}
+
 const repoPoller = new RepoPoller({
   fetch: ghFetch,
   deliver,
   onMerge: addDeployWatch,
   reported,
+  skipRun: isDeployRun,
   log,
 });
 

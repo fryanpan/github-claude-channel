@@ -38,6 +38,7 @@ function run(id: number, actor: string, sha: string, updated = new Date().toISOS
     id,
     name: "CI",
     check_suite_id: 5000 + id,
+    run_attempt: 1,
     status: "completed",
     conclusion: "success",
     event: "pull_request",
@@ -62,9 +63,17 @@ const fake = Bun.serve({
     gh.log.push(url.pathname);
     if (url.pathname === "/notifications") return Response.json(gh.notifs);
     if (url.pathname === `/repos/${REPO}/actions/runs`) {
-      return conditional(req, { total_count: gh.runs.length, workflow_runs: gh.runs });
+      const branch = url.searchParams.get("branch");
+      const event = url.searchParams.get("event");
+      const suite = url.searchParams.get("check_suite_id");
+      const runs = gh.runs.filter((r) =>
+        (!branch || r.head_branch === branch) && (!event || r.event === event) &&
+        (!suite || String(r.check_suite_id) === suite));
+      return conditional(req, { total_count: runs.length, workflow_runs: runs });
     }
     if (url.pathname === `/repos/${REPO}/pulls`) return conditional(req, gh.pulls);
+    const pull = url.pathname.match(/\/pulls\/(\d+)$/);
+    if (pull) return Response.json(gh.pulls.find((p) => String(p.number) === pull[1]) ?? {});
     const suite = url.pathname.match(/\/check-suites\/(\d+)$/);
     if (suite) return Response.json(gh.suites.get(Number(suite[1])) ?? {});
     return new Response("{}", { status: 404 });
@@ -93,6 +102,7 @@ const broker = Bun.spawn([process.execPath, BROKER], {
     GITHUB_CHANNEL_API_BASE: API,
     GITHUB_CHANNEL_REPO_POLL_MS: "100",
     GITHUB_CHANNEL_NOTIF_POLL_MS: "100",
+    GITHUB_CHANNEL_DEPLOY_POLL_MS: "100",
   },
   stdout: "ignore",
   stderr: "ignore",
@@ -193,10 +203,11 @@ describe("the broker polls watched repos directly", () => {
     ]);
   });
 
-  test("a PR someone else merged produces a merge line", async () => {
+  test("a PR someone else merged produces one merge line and one deploy watch, though it arrives both ways", async () => {
+    received.length = 0;
     const closed = new Date().toISOString();
     gh.pulls = [{
-      number: 977, title: "Add retry", state: "closed", closed_at: closed, merged_at: closed,
+      number: 977, title: "Add retry", state: "closed", closed_at: closed, merged_at: closed, merged: true,
       html_url: `https://github.com/${REPO}/pull/977`, user: { login: "bob" },
     }];
     const line = await waitFor("merge line", async () => {
@@ -204,7 +215,32 @@ describe("the broker polls watched repos directly", () => {
       return received.find((l) => l.startsWith("🔀")) ?? null;
     });
     expect(line).toBe(`🔀 PR #977 merged on \`${REPO}\`: **Add retry**\nhttps://github.com/${REPO}/pull/977`);
+    // Then the owner's notification for the same merge arrives.
+    gh.notifs = [{
+      id: "thread-977",
+      reason: "state_change",
+      repository: { full_name: REPO },
+      subject: { type: "PullRequest", title: "Add retry", url: `${API}/repos/${REPO}/pulls/977` },
+    }];
+    await waitFor("PR fetched by the notification path", () => (hits(`/repos/${REPO}/pulls/977`) > 0 ? true : null));
+    await pollsPass(`/repos/${REPO}/pulls`);
+    await drain();
+    expect(received.filter((l) => l.startsWith("🔀"))).toEqual([line]);
     const state = await (await fetch(`${BASE}/state`)).json() as { deployWatches: Record<string, unknown[]> };
     expect(state.deployWatches[REPO]?.length).toBe(1);
+  });
+
+  test("the deploy run after that merge is announced as a deploy, not also as CI", async () => {
+    received.length = 0;
+    const deploy = { ...run(5, "bob", "555cccc0000"), name: "Deploy", event: "push", head_branch: "main" };
+    gh.runs = [deploy, ...gh.runs];
+    const line = await waitFor("deploy line", async () => {
+      await drain();
+      return received.find((l) => l.startsWith("🚀")) ?? null;
+    });
+    expect(line).toContain("Deploy **Deploy** success");
+    await pollsPass(`/repos/${REPO}/actions/runs`);
+    await drain();
+    expect(received.filter((l) => l.includes("555cccc"))).toEqual([line]);
   });
 });
