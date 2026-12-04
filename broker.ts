@@ -6,13 +6,17 @@
  * Started automatically by the MCP server if not already running.
  *
  * Responsibilities:
- * - Poll /notifications every 5s and deliver to subscribed sessions
+ * - Poll /notifications every 5s for review requests, mentions and other
+ *   events aimed at the token's owner
+ * - Poll each watched repo's workflow runs and closed PRs every 30s, so CI and
+ *   merges arrive whoever started them (shared/repo-poll.ts)
  * - On PR merge: start a deploy watch for that repo
  * - Poll /actions/runs every 30s per active deploy watch (multiple in-flight supported)
  * - Route events to the right sessions by repo
  */
 
 import { formatNotif, isNewIssue, type GHNotif } from "./shared/format-notif.ts";
+import { ciLine, prLine, Reported, RepoPoller, type WorkflowRun } from "./shared/repo-poll.ts";
 
 const PORT = parseInt(process.env.GITHUB_CHANNEL_PORT ?? "7902", 10);
 /**
@@ -61,8 +65,12 @@ const { token: GITHUB_TOKEN, source: TOKEN_SOURCE, tried: TOKEN_TRIED } =
  *  reads this rather than process liveness. */
 const POLLING = Boolean(GITHUB_TOKEN);
 
-const NOTIFICATION_POLL_MS = 5_000;
-const DEPLOY_POLL_MS = 30_000;
+/** Overridable so a test can point the broker at a fake GitHub. */
+const API_BASE = (process.env.GITHUB_CHANNEL_API_BASE ?? "https://api.github.com").replace(/\/$/, "");
+const NOTIFICATION_POLL_MS = parseInt(process.env.GITHUB_CHANNEL_NOTIF_POLL_MS ?? "5000", 10);
+/** Two conditional requests per watched repo per interval; a 304 is free. */
+const REPO_POLL_MS = parseInt(process.env.GITHUB_CHANNEL_REPO_POLL_MS ?? "30000", 10);
+const DEPLOY_POLL_MS = parseInt(process.env.GITHUB_CHANNEL_DEPLOY_POLL_MS ?? "30000", 10);
 const DEPLOY_WATCH_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 const SESSION_TIMEOUT_MS = 30_000; // drop session if no heartbeat
 
@@ -88,8 +96,16 @@ interface DeployWatch {
 }
 
 const sessions = new Map<string, Session>();
+// When each repo gained its first watcher: the repo poll's "from now".
+const watchStart = new Map<string, number>();
+
+function noteWatchStart(repo: string) {
+  if (!reposWithWatchers().has(repo)) watchStart.set(repo, Date.now());
+}
 const deployWatches = new Map<string, DeployWatch[]>(); // repo → watches
 const reportedRunIds = new Set<string>(); // action run IDs already delivered
+// CI results and closed PRs already delivered, by either path.
+const reported = new Reported();
 // Keyed on thread id + reason: GitHub reuses one thread id per issue or PR, so
 // an id alone would drop an assignment on a thread first seen as `subscribed`.
 const seenNotifIds = new Set<string>();
@@ -133,17 +149,15 @@ function deliver(repo: string, message: string) {
 
 // ─── GitHub API ──────────────────────────────────────────────────────────────
 
-async function ghFetch(pathOrUrl: string): Promise<Response> {
-  const url = pathOrUrl.startsWith("https://")
-    ? pathOrUrl
-    : `https://api.github.com${pathOrUrl}`;
-  return fetch(url, {
-    headers: {
-      Authorization: `Bearer ${GITHUB_TOKEN}`,
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-    },
-  });
+async function ghFetch(pathOrUrl: string, etag?: string): Promise<Response> {
+  const url = /^https?:\/\//.test(pathOrUrl) ? pathOrUrl : `${API_BASE}${pathOrUrl}`;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${GITHUB_TOKEN}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  if (etag) headers["If-None-Match"] = etag;
+  return fetch(url, { headers });
 }
 
 // ─── Notification polling ─────────────────────────────────────────────────────
@@ -199,16 +213,32 @@ async function handleCheckSuiteNotif(repo: string, suiteUrl: string) {
     const res = await ghFetch(suiteUrl);
     if (!res.ok) return;
     const suite = await res.json() as {
+      id: number;
       conclusion: string | null;
       status: string;
-      head_branch: string;
+      head_branch: string | null;
       head_sha: string;
     };
     if (suite.status !== "completed" || !suite.conclusion) return;
-    const icon = suite.conclusion === "success" ? "✅" : "❌";
-    deliver(repo, `${icon} CI **${suite.conclusion}** on \`${repo}\` (\`${suite.head_branch}\` @ ${suite.head_sha.slice(0, 7)})`);
+    // The suite carries no attempt number; its Actions run does.
+    const attempt = await runAttempt(repo, suite.id);
+    if (!reported.claim(Reported.ci(repo, suite.id, attempt))) return; // the repo poll got it first
+    deliver(repo, ciLine(repo, { ...suite, conclusion: suite.conclusion }));
   } catch (e) {
     log(`Check suite fetch error: ${e}`);
+  }
+}
+
+/** The attempt number of the workflow run behind a check suite: 1 when the
+ *  suite is not an Actions run or the lookup fails. */
+async function runAttempt(repo: string, suiteId: number): Promise<number> {
+  try {
+    const res = await ghFetch(`/repos/${repo}/actions/runs?check_suite_id=${suiteId}&per_page=1`);
+    if (!res.ok) return 1;
+    const body = await res.json() as { workflow_runs?: Array<{ run_attempt?: number }> };
+    return body.workflow_runs?.[0]?.run_attempt ?? 1;
+  } catch {
+    return 1;
   }
 }
 
@@ -235,15 +265,15 @@ async function handlePRStateChange(repo: string, title: string, prUrl: string) {
       state: string;
       merged: boolean;
       merged_at: string | null;
+      closed_at: string | null;
       html_url: string;
     };
 
-    if (pr.state === "closed" && pr.merged && pr.merged_at) {
-      deliver(repo, `🔀 PR #${pr.number} merged on \`${repo}\`: **${pr.title}**\n${pr.html_url}`);
-      addDeployWatch(repo, pr.number, pr.title, new Date(pr.merged_at).getTime());
-    } else if (pr.state === "closed") {
-      deliver(repo, `🚫 PR #${pr.number} closed on \`${repo}\`: **${pr.title}**`);
-    }
+    if (pr.state !== "closed") return;
+    if (!reported.claim(Reported.pr(repo, pr.number, pr.closed_at))) return; // the repo poll got it first
+    const mergedAt = pr.merged ? pr.merged_at : null;
+    deliver(repo, prLine(repo, { ...pr, merged_at: mergedAt }));
+    if (mergedAt) addDeployWatch(repo, pr.number, pr.title, new Date(mergedAt).getTime());
   } catch (e) {
     log(`PR fetch error: ${e}`);
   }
@@ -284,6 +314,8 @@ async function pollDeployWatches() {
     const data = await res.json() as {
       workflow_runs: Array<{
         id: number;
+        check_suite_id: number | null;
+        run_attempt?: number;
         name: string;
         status: string;
         conclusion: string | null;
@@ -303,6 +335,8 @@ async function pollDeployWatches() {
       if (runCreatedAt < since) continue; // predates all active watches
 
       reportedRunIds.add(runId);
+      // The repo poll must not announce the same run again as plain CI.
+      reported.claim(Reported.ci(repo, run.check_suite_id ?? `run-${run.id}`, run.run_attempt ?? 1));
 
       const icon = run.conclusion === "success" ? "🚀" : "💥";
       deliver(repo, `${icon} Deploy **${run.name}** ${run.conclusion ?? "unknown"} on \`${repo}\` (${run.head_sha.slice(0, 7)} @ \`${run.head_branch}\`)\n${run.html_url}`);
@@ -325,6 +359,35 @@ async function notificationLoop() {
     pruneDeadSessions();
     await pollNotifications().catch((e) => log(`Poll error: ${e}`));
     await Bun.sleep(NOTIFICATION_POLL_MS);
+  }
+}
+
+/** The run pollDeployWatches will announce as a deploy: a push to main
+ *  created after an active watch's merge. */
+function isDeployRun(repo: string, run: WorkflowRun): boolean {
+  const active = (deployWatches.get(repo) ?? []).filter((w) => Date.now() < w.expiresAt);
+  if (active.length === 0 || run.event !== "push" || run.head_branch !== "main") return false;
+  const since = Math.min(...active.map((w) => w.mergedAt));
+  return Date.parse(run.created_at ?? "") >= since;
+}
+
+const repoPoller = new RepoPoller({
+  fetch: ghFetch,
+  deliver,
+  onMerge: addDeployWatch,
+  reported,
+  skipRun: isDeployRun,
+  watchedSince: (repo) => watchStart.get(repo),
+  log,
+});
+
+async function repoPollLoop() {
+  while (true) {
+    if (GITHUB_TOKEN) {
+      pruneDeadSessions();
+      await repoPoller.pollAll(reposWithWatchers()).catch((e) => log(`Repo poll error: ${e}`));
+    }
+    await Bun.sleep(REPO_POLL_MS);
   }
 }
 
@@ -371,6 +434,7 @@ Bun.serve({
       case "/register": {
         const id = makeId();
         const repos = new Set<string>(Array.isArray(body.repos) ? body.repos as string[] : []);
+        for (const r of repos) noteWatchStart(r);
         sessions.set(id, { id, repos, queue: [], lastSeen: Date.now() });
         log(`Session ${id} registered (repos: ${[...repos].join(", ") || "none"})`);
         return Response.json({ id });
@@ -393,6 +457,7 @@ Bun.serve({
       case "/watch": {
         const s = sessions.get(body.id as string);
         if (!s) return Response.json({ ok: false });
+        noteWatchStart(body.repo as string);
         s.repos.add(body.repo as string);
         s.lastSeen = Date.now();
         log(`Session ${s.id} watching ${body.repo}`);
@@ -448,4 +513,5 @@ if (GITHUB_TOKEN) {
 }
 
 notificationLoop();
+repoPollLoop();
 deployWatchLoop();

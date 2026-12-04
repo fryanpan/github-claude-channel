@@ -85,7 +85,7 @@ pass `cwd` (an absolute path) or the `"owner/repo"` explicitly.
 
 ## How it works
 
-A **broker daemon** runs once per user (started automatically). It polls `/notifications` every 5 seconds and `/actions/runs` every 30 seconds when a deploy watch is active. Each Claude Code session connects to the broker and receives events for the repos it's watching.
+A **broker daemon** runs once per user (started automatically). It polls `/notifications` every 5 seconds for review requests, mentions, assignments and new issues aimed at the token's owner. For CI results and closed PRs it also polls each watched repo directly every 30 seconds (`/actions/runs` and `/pulls?state=closed`), because GitHub sends a CI notification only to the person who started the run: a run another contributor starts on a repo you watch would otherwise never arrive. These are conditional requests (ETag), so an unchanged repo costs nothing against the rate limit. A repo's first poll starts from that moment and replays nothing, and an event found both ways is delivered once. Each Claude Code session connects to the broker and receives events for the repos it's watching.
 
 Multiple sessions on the same machine all receive events — each session independently subscribes to repos, and the broker fans out deliveries.
 
