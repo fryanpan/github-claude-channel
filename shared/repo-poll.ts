@@ -118,6 +118,9 @@ export interface RepoPollerDeps {
   /** A run another reader owns: the deploy watch announces a merge's deploy
    *  run as a deploy, so the repo poll leaves it alone. */
   skipRun?: (repo: string, run: WorkflowRun) => boolean;
+  /** When a session started watching the repo. The first poll can come up to
+   *  an interval later; what finished in between is news, not history. */
+  watchedSince?: (repo: string) => number | undefined;
   now?: () => number;
   log?: (msg: string) => void;
 }
@@ -150,6 +153,11 @@ export class RepoPoller {
       if (this.now() < this.pausedUntil) return;
       await this.pollRepo(repo);
     }
+  }
+
+  private baseline(repo: string): number {
+    const since = this.deps.watchedSince?.(repo);
+    return since !== undefined && since <= this.now() ? since : this.now();
   }
 
   async pollRepo(repo: string): Promise<void> {
@@ -207,16 +215,17 @@ export class RepoPoller {
     const runs = Array.isArray(body.workflow_runs) ? body.workflow_runs : [];
 
     const first = st.baselineRuns === null;
-    if (first) st.baselineRuns = this.now();
+    if (first) st.baselineRuns = this.baseline(repo);
     const floor = st.baselineRuns! - CLOCK_SLACK_MS;
 
     for (const run of runs) {
       if (run.status !== "completed" || !run.conclusion) continue;
       const key = Reported.ci(repo, run.check_suite_id ?? `run-${run.id}`, run.run_attempt ?? 1);
-      // First sight of a repo: what has already finished is history. Mark it
-      // seen and announce nothing.
-      if (first) { this.deps.reported.claim(key); continue; }
-      if (Date.parse(run.updated_at) < floor) continue;
+      const at = Date.parse(run.updated_at);
+      // First sight of a repo: what finished before the watch began is
+      // history. Mark it seen and announce nothing.
+      if (first && !(at >= st.baselineRuns!)) { this.deps.reported.claim(key); continue; }
+      if (at < floor) continue;
       if (this.deps.skipRun?.(repo, run)) continue;
       if (!this.deps.reported.claim(key)) continue;
       this.deps.deliver(repo, ciLine(repo, {
@@ -232,16 +241,17 @@ export class RepoPoller {
     if (!Array.isArray(pulls)) return;
 
     const first = st.baselinePulls === null;
-    if (first) st.baselinePulls = this.now();
+    if (first) st.baselinePulls = this.baseline(repo);
     const floor = st.baselinePulls! - CLOCK_SLACK_MS;
 
     for (const pr of pulls) {
       if (!pr.closed_at) continue;
       const key = Reported.pr(repo, pr.number, pr.closed_at);
-      if (first) { this.deps.reported.claim(key); continue; }
+      const at = Date.parse(pr.closed_at);
+      if (first && !(at >= st.baselinePulls!)) { this.deps.reported.claim(key); continue; }
       // Sorted by update, so an old PR that just got a comment rises to the
       // top; its close is not news.
-      if (Date.parse(pr.closed_at) < floor) continue;
+      if (at < floor) continue;
       if (!this.deps.reported.claim(key)) continue;
       this.deps.deliver(repo, prLine(repo, pr));
       if (pr.merged_at) this.deps.onMerge(repo, pr.number, pr.title, Date.parse(pr.merged_at));

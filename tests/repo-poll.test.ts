@@ -73,6 +73,24 @@ describe("RepoPoller", () => {
     expect(lines.length).toBe(1);
   });
 
+  test("a run that finished after the watch began but before the first poll is news", async () => {
+    const { gh, lines, reported } = setup();
+    let now = T0 + 25_000;
+    const poller = new RepoPoller({
+      fetch: gh.fetch, deliver: (_r, m) => lines.push(m), onMerge: () => {}, reported,
+      now: () => now, watchedSince: () => T0,
+    });
+    gh.state.runs = [
+      run(8, { updated_at: new Date(T0 + 10_000).toISOString() }),
+      run(9, { updated_at: new Date(T0 - 5_000).toISOString() }),
+    ];
+    await poller.pollAll(new Set([REPO]));
+    expect(lines).toEqual(["✅ CI **success** on `riverbend/harborlight` (`feature` @ abcdef8)"]);
+    now += 30_000;
+    await poller.pollAll(new Set([REPO]));
+    expect(lines.length).toBe(1);
+  });
+
   test("an in-progress run is announced when it completes", async () => {
     const { gh, lines, poller, advance } = setup();
     gh.state.runs = [run(3, { status: "in_progress", conclusion: null })];

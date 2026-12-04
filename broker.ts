@@ -96,6 +96,12 @@ interface DeployWatch {
 }
 
 const sessions = new Map<string, Session>();
+// When each repo gained its first watcher: the repo poll's "from now".
+const watchStart = new Map<string, number>();
+
+function noteWatchStart(repo: string) {
+  if (!reposWithWatchers().has(repo)) watchStart.set(repo, Date.now());
+}
 const deployWatches = new Map<string, DeployWatch[]>(); // repo → watches
 const reportedRunIds = new Set<string>(); // action run IDs already delivered
 // CI results and closed PRs already delivered, by either path.
@@ -371,6 +377,7 @@ const repoPoller = new RepoPoller({
   onMerge: addDeployWatch,
   reported,
   skipRun: isDeployRun,
+  watchedSince: (repo) => watchStart.get(repo),
   log,
 });
 
@@ -427,6 +434,7 @@ Bun.serve({
       case "/register": {
         const id = makeId();
         const repos = new Set<string>(Array.isArray(body.repos) ? body.repos as string[] : []);
+        for (const r of repos) noteWatchStart(r);
         sessions.set(id, { id, repos, queue: [], lastSeen: Date.now() });
         log(`Session ${id} registered (repos: ${[...repos].join(", ") || "none"})`);
         return Response.json({ id });
@@ -449,6 +457,7 @@ Bun.serve({
       case "/watch": {
         const s = sessions.get(body.id as string);
         if (!s) return Response.json({ ok: false });
+        noteWatchStart(body.repo as string);
         s.repos.add(body.repo as string);
         s.lastSeen = Date.now();
         log(`Session ${s.id} watching ${body.repo}`);
